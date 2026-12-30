@@ -615,6 +615,11 @@ static void AutoAssignControllersOnBoot()
   const size_t active_count = std::min<size_t>(pads.size(), 4);
   const auto lock = ControllerEmu::EmulatedController::GetStateLock();
 
+  // Hide the on-screen touch overlay automatically when any real gamepad is active.
+  static const Config::Info<bool> s_show_input_overlay{
+      {Config::System::Main, "Android", "ShowInputOverlay"}, false};
+  Config::SetBaseOrCurrent(s_show_input_overlay, false);
+
   // --- GameCube Pads (P1..P4) ---
   if (!Pad::GetConfig()->ControllersNeedToBeCreated())
   {

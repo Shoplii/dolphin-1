@@ -280,7 +280,7 @@ enum class BooleanSetting(
         Settings.FILE_DOLPHIN,
         Settings.SECTION_INI_ANDROID,
         "ShowInputOverlay",
-        true
+        false
     ),
     MAIN_IR_ALWAYS_RECENTER(
         Settings.FILE_DOLPHIN,
