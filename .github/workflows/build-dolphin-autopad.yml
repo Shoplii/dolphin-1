@@ -39,14 +39,29 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-37" "build-tools;37.0.0" "ndk;30.0.15729638" || \
-            "$SDKMANAGER" --install "platform-tools" "platforms;android-37" "ndk;30.0.15729638"
-          CMAKE_PKG=$("$SDKMANAGER" --list | awk '/cmake;3\.(2[5-9]|[3-9][0-9])\./ {print $1}' | sort -V | tail -n 1)
-          echo "Selected CMake package: ${CMAKE_PKG:-none}"
-          if [ -n "$CMAKE_PKG" ]; then
-            "$SDKMANAGER" --install "$CMAKE_PKG"
+
+          # Print matching packages so logs are crystal clear if Google renames minor suffixes.
+          LIST=$("$SDKMANAGER" --list --channel=1)
+          echo "=== Matching platforms / build-tools / ndk / cmake ==="
+          echo "$LIST" | grep -E 'platforms;android-37|build-tools;37|ndk;30\.|cmake;3\.' | head -n 40 || true
+
+          PLAT_PKG=$(echo "$LIST" | awk '/platforms;android-37/ {print $1}' | sort -V | head -n 1)
+          if [ -z "$PLAT_PKG" ]; then
+            PLAT_PKG=$(echo "$LIST" | awk '/platforms;android-3[67]/ {print $1}' | sort -V | tail -n 1)
           fi
-          ls -la "$ANDROID_HOME/cmake" || true
+          BT_PKG=$(echo "$LIST" | awk '/build-tools;37/ {print $1}' | sort -V | tail -n 1)
+          NDK_PKG="ndk;30.0.15729638"
+          CMAKE_PKG=$(echo "$LIST" | awk '/cmake;3\.(2[5-9]|[3-9][0-9])\./ {print $1}' | sort -V | tail -n 1)
+
+          echo "Installing: platform-tools ${PLAT_PKG} ${BT_PKG} ${NDK_PKG} ${CMAKE_PKG}"
+          PKGS=("platform-tools")
+          [ -n "$PLAT_PKG" ] && PKGS+=("$PLAT_PKG")
+          [ -n "$BT_PKG" ] && PKGS+=("$BT_PKG")
+          PKGS+=("$NDK_PKG")
+          [ -n "$CMAKE_PKG" ] && PKGS+=("$CMAKE_PKG")
+
+          "$SDKMANAGER" --channel=1 --install "${PKGS[@]}"
+          ls -la "$ANDROID_HOME/platforms" "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake" || true
 
       - name: Build Dolphin AutoPad APK (arm64-v8a)
         working-directory: Source/Android
