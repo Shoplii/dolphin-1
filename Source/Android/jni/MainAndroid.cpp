@@ -1,7 +1,9 @@
 // Copyright 2003 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <condition_variable>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -13,6 +15,7 @@
 #include <vector>
 
 #include <EGL/egl.h>
+#include <android/input.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <fmt/format.h>
@@ -43,7 +46,20 @@
 #include "Core/DolphinAnalytics.h"
 #include "Core/HW/DVD/DVDInterface.h"
 #include "Core/HW/ProcessorInterface.h"
+#include "Common/Config/Config.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/Config/WiimoteSettings.h"
+#include "Core/HW/GCPad.h"
+#include "Core/HW/GCPadEmu.h"
+#include "Core/HW/SI/SI_Device.h"
 #include "Core/HW/Wiimote.h"
+#include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
+#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
+#include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
+#include "InputCommon/ControllerEmu/ControllerEmu.h"
+#include "InputCommon/ControllerInterface/Android/Android.h"
+#include "InputCommon/ControllerInterface/ControllerInterface.h"
+#include "InputCommon/InputConfig.h"
 #include "Core/HW/WiimoteReal/WiimoteReal.h"
 #include "Core/Host.h"
 #include "Core/PowerPC/JitInterface.h"
@@ -554,6 +570,279 @@ static float GetRenderSurfaceScale(JNIEnv* env)
   return env->CallStaticFloatMethod(native_library_class, get_render_surface_scale_method);
 }
 
+static std::string AutoAxis(int axis, bool negative)
+{
+  return fmt::format("Axis {}{}", axis, negative ? '-' : '+');
+}
+
+static std::string PickFirstInput(const ciface::Core::Device* dev,
+                                  std::initializer_list<std::string> candidates)
+{
+  for (const auto& name : candidates)
+  {
+    if (dev->FindInput(name) != nullptr)
+      return fmt::format("`{}`", name);
+  }
+  return "";
+}
+
+static std::string PickOrInputs(const ciface::Core::Device* dev,
+                                std::initializer_list<std::string> candidates)
+{
+  std::string expr;
+  for (const auto& name : candidates)
+  {
+    if (dev->FindInput(name) != nullptr)
+    {
+      if (!expr.empty())
+        expr += " | ";
+      expr += fmt::format("`{}`", name);
+    }
+  }
+  return expr;
+}
+
+static void AutoAssignControllersOnBoot()
+{
+  const auto pads = ciface::Android::GetPreferredAutoPadGamepads();
+  if (pads.empty())
+  {
+    __android_log_print(ANDROID_LOG_INFO, DOLPHIN_TAG,
+                        "AutoPad: no real gamepads detected; keeping existing config");
+    return;
+  }
+
+  const size_t active_count = std::min<size_t>(pads.size(), 4);
+  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
+
+  // --- GameCube Pads (P1..P4) ---
+  if (!Pad::GetConfig()->ControllersNeedToBeCreated())
+  {
+    for (int i = 0; i < 4; ++i)
+    {
+      if (static_cast<size_t>(i) < active_count)
+      {
+        const auto& info = pads[i];
+        const auto dev = g_controller_interface.FindDevice(info.qualifier);
+        if (!dev)
+          continue;
+
+        auto* pad = static_cast<GCPad*>(Pad::GetConfig()->GetController(i));
+        pad->SetDefaultDevice(info.qualifier);
+
+        // Face buttons: Xbox layout (A bottom, B right, X left, Y top)
+        if (auto* buttons = pad->GetGroup(PadGroup::Buttons))
+        {
+          buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button A"}));
+          buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button B"}));
+          buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button X"}));
+          buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button Y"}));
+          buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Button R1", "Button L1"}));
+          buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Start", "Select"}));
+        }
+
+        // Main Stick (Left analog)
+        if (auto* main_stick = pad->GetGroup(PadGroup::MainStick))
+        {
+          main_stick->SetControlExpression(
+              0, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Y, true)}));
+          main_stick->SetControlExpression(
+              1, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Y, false)}));
+          main_stick->SetControlExpression(
+              2, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_X, true)}));
+          main_stick->SetControlExpression(
+              3, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_X, false)}));
+        }
+
+        // C-Stick (Right analog: supports both Z/RZ and RX/RY controllers)
+        if (auto* c_stick = pad->GetGroup(PadGroup::CStick))
+        {
+          c_stick->SetControlExpression(
+              0, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RZ, true),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RY, true)}));
+          c_stick->SetControlExpression(
+              1, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RZ, false),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RY, false)}));
+          c_stick->SetControlExpression(
+              2, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Z, true),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RX, true)}));
+          c_stick->SetControlExpression(
+              3, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Z, false),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RX, false)}));
+        }
+
+        // Triggers (supports analog LTRIGGER/RTRIGGER/BRAKE/GAS AND digital Switch L2/R2)
+        if (auto* triggers = pad->GetGroup(PadGroup::Triggers))
+        {
+          triggers->SetControlExpression(
+              0, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
+                                          AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
+                                          "Button L2"}));
+          triggers->SetControlExpression(
+              1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RTRIGGER, false),
+                                          AutoAxis(AMOTION_EVENT_AXIS_GAS, false),
+                                          "Button R2"}));
+          triggers->SetControlExpression(
+              2, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
+                                            AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
+                                            "Button L2"}));
+          triggers->SetControlExpression(
+              3, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RTRIGGER, false),
+                                            AutoAxis(AMOTION_EVENT_AXIS_GAS, false),
+                                            "Button R2"}));
+        }
+
+        // D-Pad (supports both HAT axes and digital DPAD keys)
+        if (auto* dpad = pad->GetGroup(PadGroup::DPad))
+        {
+          dpad->SetControlExpression(
+              0, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_Y, true), "Up"}));
+          dpad->SetControlExpression(
+              1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_Y, false), "Down"}));
+          dpad->SetControlExpression(
+              2, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_X, true), "Left"}));
+          dpad->SetControlExpression(
+              3, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_X, false), "Right"}));
+        }
+
+        // Rumble
+        if (auto* rumble = pad->GetGroup(PadGroup::Rumble))
+        {
+          rumble->SetControlExpression(0,
+                                       dev->FindOutput("Motor 0") != nullptr ? "`Motor 0`" : "");
+        }
+
+        pad->UpdateReferences(g_controller_interface);
+        Config::SetBaseOrCurrent(Config::GetInfoForSIDevice(i),
+                                 SerialInterface::SIDEVICE_GC_CONTROLLER);
+
+        __android_log_print(ANDROID_LOG_INFO, DOLPHIN_TAG,
+                            "AutoPad GC P%d -> %s (ext=%d)", i + 1,
+                            info.qualifier.ToString().c_str(), info.is_external);
+      }
+      else
+      {
+        Config::SetBaseOrCurrent(Config::GetInfoForSIDevice(i), SerialInterface::SIDEVICE_NONE);
+      }
+    }
+    Pad::GetConfig()->SaveConfig();
+  }
+
+  // --- Wii Remotes + Nunchuk (P1..P4) ---
+  if (!Wiimote::GetConfig()->ControllersNeedToBeCreated())
+  {
+    for (int i = 0; i < 4; ++i)
+    {
+      if (static_cast<size_t>(i) < active_count)
+      {
+        const auto& info = pads[i];
+        const auto dev = g_controller_interface.FindDevice(info.qualifier);
+        if (!dev)
+          continue;
+
+        auto* wiimote = Wiimote::GetConfig()->GetController(i);
+        wiimote->SetDefaultDevice(info.qualifier);
+
+        if (auto* buttons = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Buttons))
+        {
+          buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button A"}));
+          buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button B"}));
+          buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button X"}));
+          buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button Y"}));
+          buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Select", "Button L1"}));
+          buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Start"}));
+          buttons->SetControlExpression(6, PickFirstInput(dev.get(), {"Mode", "Button R3"}));
+        }
+
+        if (auto* dpad = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::DPad))
+        {
+          dpad->SetControlExpression(
+              0, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_Y, true), "Up"}));
+          dpad->SetControlExpression(
+              1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_Y, false), "Down"}));
+          dpad->SetControlExpression(
+              2, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_X, true), "Left"}));
+          dpad->SetControlExpression(
+              3, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_HAT_X, false), "Right"}));
+        }
+
+        if (auto* ir = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Point))
+        {
+          ir->SetControlExpression(
+              0, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RZ, true),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RY, true)}));
+          ir->SetControlExpression(
+              1, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RZ, false),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RY, false)}));
+          ir->SetControlExpression(
+              2, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Z, true),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RX, true)}));
+          ir->SetControlExpression(
+              3, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Z, false),
+                                            AutoAxis(AMOTION_EVENT_AXIS_RX, false)}));
+        }
+
+        if (auto* shake = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Shake))
+        {
+          const std::string btn = PickFirstInput(dev.get(), {"Button R1", "Button R3"});
+          shake->SetControlExpression(0, btn);
+          shake->SetControlExpression(1, btn);
+          shake->SetControlExpression(2, btn);
+        }
+
+        if (auto* rumble = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Rumble))
+        {
+          rumble->SetControlExpression(0,
+                                       dev->FindOutput("Motor 0") != nullptr ? "`Motor 0`" : "");
+        }
+
+        if (auto* att = static_cast<ControllerEmu::Attachments*>(
+                Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Attachments)))
+        {
+          att->SetSelectedAttachment(1);  // Nunchuk
+        }
+
+        if (auto* n_buttons = Wiimote::GetNunchukGroup(i, WiimoteEmu::NunchukGroup::Buttons))
+        {
+          n_buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button L1"}));
+          n_buttons->SetControlExpression(
+              1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
+                                          AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
+                                          "Button L2"}));
+        }
+
+        if (auto* n_stick = Wiimote::GetNunchukGroup(i, WiimoteEmu::NunchukGroup::Stick))
+        {
+          n_stick->SetControlExpression(
+              0, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Y, true)}));
+          n_stick->SetControlExpression(
+              1, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_Y, false)}));
+          n_stick->SetControlExpression(
+              2, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_X, true)}));
+          n_stick->SetControlExpression(
+              3, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_X, false)}));
+        }
+
+        if (auto* n_shake = Wiimote::GetNunchukGroup(i, WiimoteEmu::NunchukGroup::Shake))
+        {
+          const std::string btn = PickFirstInput(dev.get(), {"Button L3", "Button L1"});
+          n_shake->SetControlExpression(0, btn);
+          n_shake->SetControlExpression(1, btn);
+          n_shake->SetControlExpression(2, btn);
+        }
+
+        wiimote->UpdateReferences(g_controller_interface);
+        Config::SetBaseOrCurrent(Config::GetInfoForWiimoteSource(i), WiimoteSource::Emulated);
+      }
+      else
+      {
+        Config::SetBaseOrCurrent(Config::GetInfoForWiimoteSource(i), WiimoteSource::None);
+      }
+    }
+    Wiimote::GetConfig()->SaveConfig();
+  }
+}
+
 static void Run(JNIEnv* env, std::unique_ptr<BootParameters>&& boot, bool riivolution)
 {
   if (riivolution && std::holds_alternative<BootParameters::Disc>(boot->parameters))
@@ -573,6 +862,10 @@ static void Run(JNIEnv* env, std::unique_ptr<BootParameters>&& boot, bool riivol
 
   WindowSystemInfo wsi(WindowSystemType::Android, nullptr, s_surf, s_surf);
   wsi.render_surface_scale = GetRenderSurfaceScale(env);
+
+  // Auto-detect connected gamepads (external dock pads preferred, RP5 built-in for handheld)
+  // and map them automatically using Xbox face layout (A bottom, B right, X left, Y top).
+  AutoAssignControllersOnBoot();
 
   if (BootManager::BootCore(Core::System::GetInstance(), std::move(boot), wsi))
   {

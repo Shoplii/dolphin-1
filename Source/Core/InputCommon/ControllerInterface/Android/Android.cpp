@@ -5,8 +5,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <vector>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -44,6 +48,7 @@ jmethodID s_input_device_get_controller_number;
 jmethodID s_input_device_get_motion_ranges;
 jmethodID s_input_device_get_name;
 jmethodID s_input_device_get_sources;
+jmethodID s_input_device_is_external;
 jmethodID s_input_device_has_keys;
 
 jclass s_motion_range_class;
@@ -89,6 +94,122 @@ using Clock = std::chrono::steady_clock;
 constexpr Clock::duration ACTIVE_INPUT_TIMEOUT = std::chrono::milliseconds(1000);
 
 std::unordered_map<jint, ciface::Core::DeviceQualifier> s_device_id_to_device_qualifier;
+
+// Recyclable 1-based slot IDs per device name so sleeping/reconnecting controllers
+// (e.g. 3 identical GameSir Nova Lite dongles) always return to their exact slot
+// (Android/1/..., Android/2/..., Android/3/...) even if Android renumbers them.
+std::mutex s_autopad_mutex;
+std::unordered_map<std::string, std::unordered_map<jint, int>> s_name_to_device_slots;
+std::unordered_map<jint, ciface::Android::TrackedGamepadInfo> s_tracked_gamepads_by_id;
+
+std::string ToLowerAscii(std::string_view input)
+{
+  std::string out(input);
+  std::ranges::transform(out, out.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+bool MatchesKnownGamepadName(const std::string& lower_name)
+{
+  static constexpr std::array<std::string_view, 13> hints = {
+      "retroid",     "rp5",     "odin",     "gamesir", "nova",
+      "afterglow",   "pdp",     "xbox",     "x-box",   "xinput",
+      "hid gamepad", "switch",  "pro controller"};
+  return std::ranges::any_of(hints, [&](std::string_view h) { return lower_name.contains(h); });
+}
+
+bool IsGhostHidName(const std::string& lower_name)
+{
+  static constexpr std::array<std::string_view, 10> ignored = {
+      "consumer control", "consumer_control", "consumer",    "system control",
+      "wireless radio",   "uinput-fpc",       "fingerprint", "touchscreen",
+      "touch_screen",     "headset"};
+  return std::ranges::any_of(ignored, [&](std::string_view bad) { return lower_name.contains(bad); });
+}
+
+bool IsLikelyBuiltInName(const std::string& lower_name)
+{
+  return lower_name.contains("retroid") || lower_name.contains("rp5") ||
+         lower_name.contains("odin") || lower_name.contains("builtin") ||
+         lower_name.contains("built-in");
+}
+
+bool IsExternalInputDevice(JNIEnv* env, jobject input_device, const std::string& lower_name)
+{
+  if (s_input_device_is_external != nullptr)
+  {
+    const jboolean ext = env->CallBooleanMethod(input_device, s_input_device_is_external);
+    if (env->ExceptionCheck())
+    {
+      env->ExceptionClear();
+    }
+    else
+    {
+      return ext == JNI_TRUE;
+    }
+  }
+  return !IsLikelyBuiltInName(lower_name);
+}
+
+bool HasAnalogStickAxes(JNIEnv* env, jobject input_device)
+{
+  jobject motion_ranges_list =
+      env->CallObjectMethod(input_device, s_input_device_get_motion_ranges);
+  if (!motion_ranges_list)
+    return false;
+
+  bool has_x = false;
+  bool has_y = false;
+  const jint count = env->CallIntMethod(motion_ranges_list, s_list_size);
+  for (jint i = 0; i < count; ++i)
+  {
+    jobject range = env->CallObjectMethod(motion_ranges_list, s_list_get, i);
+    const jint axis = env->CallIntMethod(range, s_motion_range_get_axis);
+    const jfloat min_v = env->CallFloatMethod(range, s_motion_range_get_min);
+    const jfloat max_v = env->CallFloatMethod(range, s_motion_range_get_max);
+    env->DeleteLocalRef(range);
+    if (axis == AMOTION_EVENT_AXIS_X && min_v < 0 && max_v > 0)
+      has_x = true;
+    else if (axis == AMOTION_EVENT_AXIS_Y && min_v < 0 && max_v > 0)
+      has_y = true;
+  }
+  env->DeleteLocalRef(motion_ranges_list);
+  return has_x && has_y;
+}
+
+int AllocateRecyclableSlotLocked(const std::string& name, jint device_id)
+{
+  auto& map = s_name_to_device_slots[name];
+  if (const auto it = map.find(device_id); it != map.end())
+    return it->second;
+
+  int slot = 1;
+  while (true)
+  {
+    const bool in_use =
+        std::ranges::any_of(map, [slot](const auto& kv) { return kv.second == slot; });
+    if (!in_use)
+      break;
+    ++slot;
+  }
+  map[device_id] = slot;
+  return slot;
+}
+
+void ReleaseRecyclableSlotLocked(jint device_id)
+{
+  for (auto& [_, map] : s_name_to_device_slots)
+    map.erase(device_id);
+  s_tracked_gamepads_by_id.erase(device_id);
+}
+
+bool IsPreferredGameSirName(const std::string& lower_name)
+{
+  return lower_name.contains("gamesir") || lower_name.contains("nova") ||
+         lower_name.contains("hid gamepad") || lower_name.contains("xbox") ||
+         lower_name.contains("x-box");
+}
 
 constexpr int MAX_KEYCODE = AKEYCODE_PROFILE_SWITCH;  // Up to date as of SDK 31
 
@@ -630,7 +751,24 @@ public:
     m_name = GetJString(env, j_name);
     env->DeleteLocalRef(j_name);
 
-    DEBUG_LOG_FMT(CONTROLLERINTERFACE, "Sources for {}: {:08x}", GetQualifiedName(), m_source);
+    const std::string lower_name = ToLowerAscii(m_name);
+    const bool has_sticks = HasAnalogStickAxes(env, input_device);
+    const bool has_gamepad_source =
+        (m_source & (AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK)) != 0;
+    m_is_external = IsExternalInputDevice(env, input_device, lower_name);
+    m_is_real_gamepad =
+        has_gamepad_source &&
+        (has_sticks || m_controller_number != 0 || MatchesKnownGamepadName(lower_name));
+
+    if (m_is_real_gamepad)
+    {
+      std::lock_guard lk(s_autopad_mutex);
+      m_recycled_slot = AllocateRecyclableSlotLocked(m_name, device_id);
+    }
+
+    DEBUG_LOG_FMT(CONTROLLERINTERFACE, "Sources for {}: {:08x} (ext={}, pad={}, slot={})",
+                  GetQualifiedName(), m_source, m_is_external, m_is_real_gamepad,
+                  m_recycled_slot.value_or(0));
 
     AddKeys(env, input_device);
     AddAxes(env, input_device);
@@ -657,11 +795,15 @@ public:
 
   std::optional<int> GetPreferredId() const override
   {
+    if (m_recycled_slot.has_value())
+      return m_recycled_slot;
     return m_controller_number != 0 ? std::make_optional(m_controller_number) : std::nullopt;
   }
 
   int GetSortPriority() const override
   {
+    if (m_is_real_gamepad)
+      return m_is_external ? 1 : 0;
     // If m_controller_number is non-zero, Android considers this to be a gamepad
     if (m_controller_number != 0)
       return 0;
@@ -676,6 +818,8 @@ public:
   }
 
   std::optional<jint> GetDeviceID() const { return m_device_id; }
+  bool IsRealGamepad() const { return m_is_real_gamepad; }
+  bool IsExternal() const { return m_is_external; }
 
   jobject GetSensorEventListener() { return m_sensor_event_listener; }
 
@@ -813,6 +957,9 @@ private:
   const int m_source;
   const int m_controller_number;
   const std::optional<jint> m_device_id;
+  bool m_is_external = false;
+  bool m_is_real_gamepad = false;
+  std::optional<int> m_recycled_slot;
   std::string m_name;
 };
 
@@ -853,6 +1000,12 @@ InputBackend::InputBackend(ControllerInterface* controller_interface)
   s_input_device_get_name =
       env->GetMethodID(s_input_device_class, "getName", "()Ljava/lang/String;");
   s_input_device_get_sources = env->GetMethodID(s_input_device_class, "getSources", "()I");
+  s_input_device_is_external = env->GetMethodID(s_input_device_class, "isExternal", "()Z");
+  if (env->ExceptionCheck())
+  {
+    env->ExceptionClear();
+    s_input_device_is_external = nullptr;
+  }
   s_input_device_has_keys = env->GetMethodID(s_input_device_class, "hasKeys", "([I)[Z");
   env->DeleteLocalRef(input_device_class);
 
@@ -973,6 +1126,25 @@ void InputBackend::AddDevice(JNIEnv* env, jint device_id)
     return;
   }
 
+  // Filter ghost HID companion interfaces (e.g. GameSir Nova Lite's "GAMEPAD CONSUMER CONTROL")
+  // before creating an AndroidDevice so they never steal slots or clutter Dolphin's device list.
+  {
+    jstring j_probe_name =
+        reinterpret_cast<jstring>(env->CallObjectMethod(input_device, s_input_device_get_name));
+    const std::string probe_lower = ToLowerAscii(GetJString(env, j_probe_name));
+    env->DeleteLocalRef(j_probe_name);
+
+    const bool has_sticks = HasAnalogStickAxes(env, input_device);
+    if (IsGhostHidName(probe_lower) ||
+        (!has_sticks && (probe_lower.contains("keyboard") || probe_lower.contains("mouse"))))
+    {
+      INFO_LOG_FMT(CONTROLLERINTERFACE, "Ignoring ghost HID device ID {} ({})", device_id,
+                   probe_lower);
+      env->DeleteLocalRef(input_device);
+      return;
+    }
+  }
+
   auto device = std::make_shared<AndroidDevice>(env, device_id, input_device);
 
   env->DeleteLocalRef(input_device);
@@ -988,6 +1160,17 @@ void InputBackend::AddDevice(JNIEnv* env, jint device_id)
   INFO_LOG_FMT(CONTROLLERINTERFACE, "Added device ID {} as {}", device_id,
                device->GetQualifiedName());
   s_device_id_to_device_qualifier.emplace(device_id, qualifier);
+
+  if (device->IsRealGamepad())
+  {
+    std::lock_guard lk(s_autopad_mutex);
+    s_tracked_gamepads_by_id[device_id] = TrackedGamepadInfo{
+        .qualifier = qualifier,
+        .name = device->GetName(),
+        .slot_id = device->GetId(),
+        .is_external = device->IsExternal(),
+    };
+  }
 
   jstring j_qualifier = ToJString(env, qualifier.ToString());
   env->CallVoidMethod(device->GetSensorEventListener(),
@@ -1026,11 +1209,20 @@ void InputBackend::RemoveDevice(jint device_id)
   });
 
   s_device_id_to_device_qualifier.erase(device_id);
+  {
+    std::lock_guard lk(s_autopad_mutex);
+    ReleaseRecyclableSlotLocked(device_id);
+  }
 }
 
 void InputBackend::PopulateDevices()
 {
   INFO_LOG_FMT(CONTROLLERINTERFACE, "Android populating devices");
+  {
+    std::lock_guard lk(s_autopad_mutex);
+    s_name_to_device_slots.clear();
+    s_tracked_gamepads_by_id.clear();
+  }
 
   JNIEnv* env = IDCache::GetEnvForThread();
 
@@ -1044,6 +1236,44 @@ void InputBackend::PopulateDevices()
   env->DeleteLocalRef(device_ids_array);
 
   AddSensorDevice(env);
+}
+
+std::vector<TrackedGamepadInfo> GetPreferredAutoPadGamepads()
+{
+  std::vector<TrackedGamepadInfo> externals;
+  std::vector<TrackedGamepadInfo> internals;
+
+  {
+    std::lock_guard lk(s_autopad_mutex);
+    for (const auto& [_, info] : s_tracked_gamepads_by_id)
+    {
+      if (info.is_external)
+        externals.push_back(info);
+      else
+        internals.push_back(info);
+    }
+  }
+
+  auto sort_fn = [](const TrackedGamepadInfo& a, const TrackedGamepadInfo& b) {
+    const std::string la = ToLowerAscii(a.name);
+    const std::string lb = ToLowerAscii(b.name);
+    const bool ga = IsPreferredGameSirName(la);
+    const bool gb = IsPreferredGameSirName(lb);
+    if (ga != gb)
+      return ga > gb;
+    if (a.name != b.name)
+      return a.name < b.name;
+    return a.slot_id < b.slot_id;
+  };
+
+  if (!externals.empty())
+  {
+    std::ranges::sort(externals, sort_fn);
+    return externals;
+  }
+
+  std::ranges::sort(internals, sort_fn);
+  return internals;
 }
 
 }  // namespace ciface::Android
