@@ -36,7 +36,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "org.dolphinemu.dolphinemu.autopad"
+        applicationId = "org.dolphinemu.dolphinemu"
         minSdk = 24
         targetSdk = 37
 
