@@ -1,4 +1,4 @@
-name: Build Dolphin AutoPad (arm64-v8a)
+name: Build Dolphin AutoPad (arm64-v8a Release)
 
 on:
   workflow_dispatch:
@@ -43,6 +43,35 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Prepare signing keystore
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/autopad.jks"
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            echo "ks_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "ks_pass=$KEYSTORE_PASS" >> "$GITHUB_OUTPUT"
+            echo "key_alias=$KEY_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$KEY_PASS" >> "$GITHUB_OUTPUT"
+          else
+            # Personal sideload signing key (configure secrets above to keep signature fixed across runs).
+            GEN_PASS=$(openssl rand -hex 16)
+            echo "::add-mask::$GEN_PASS"
+            keytool -genkeypair -v -keystore "$KS_PATH" \
+              -storepass "$GEN_PASS" -keypass "$GEN_PASS" \
+              -alias autopad -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Dolphin AutoPad,O=Personal,C=MX"
+            echo "ks_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "ks_pass=$GEN_PASS" >> "$GITHUB_OUTPUT"
+            echo "key_alias=autopad" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$GEN_PASS" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Android SDK 37, NDK r30, and CMake
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -66,24 +95,29 @@ jobs:
 
           "$SDKMANAGER" --channel=1 --install "${PKGS[@]}"
 
-      - name: Build Dolphin AutoPad APK (arm64-v8a)
+      - name: Build Dolphin AutoPad Release APK (arm64-v8a)
         working-directory: Source/Android
         env:
           JAVA_OPTS: "-Xmx4g"
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g"
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --stacktrace \
+            -Pkeystore="${{ steps.keystore.outputs.ks_path }}" \
+            -Pstorepass="${{ steps.keystore.outputs.ks_pass }}" \
+            -Pkeyalias="${{ steps.keystore.outputs.key_alias }}" \
+            -Pkeypass="${{ steps.keystore.outputs.key_pass }}"
 
-      - name: Verify Sys GC font assets inside APK
+      - name: Verify Sys GC font assets inside Release APK
         run: |
-          APK="Source/Android/app/build/outputs/apk/debug/app-debug.apk"
+          APK="Source/Android/app/build/outputs/apk/release/app-release.apk"
+          ls -lh "$APK"
           unzip -l "$APK" | grep 'assets/Sys/GC/'
           unzip -l "$APK" | grep -q 'assets/Sys/GC/font_western.bin' || (echo "ERROR: missing assets/Sys/GC/font_western.bin!" && exit 1)
 
-      - name: Upload Dolphin AutoPad APK
+      - name: Upload Dolphin AutoPad Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: Dolphin-AutoPad-arm64-apk
-          path: Source/Android/app/build/outputs/apk/debug/app-debug.apk
+          name: Dolphin-AutoPad-Release-arm64-apk
+          path: Source/Android/app/build/outputs/apk/release/app-release.apk
           retention-days: 30
