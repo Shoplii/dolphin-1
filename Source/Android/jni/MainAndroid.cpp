@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cctype>
 #include <condition_variable>
 #include <initializer_list>
 #include <cstdio>
@@ -602,6 +603,19 @@ static std::string PickOrInputs(const ciface::Core::Device* dev,
   return expr;
 }
 
+static bool IsAfterglowSwitchGeneric(const std::string& name, const ciface::Core::Device* dev)
+{
+  std::string lower(name);
+  std::ranges::transform(lower, lower.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  // PDP Afterglow Deluxe+ Audio Wired Controller for Switch (VID 0e6f) uses raw HID buttons
+  // b0..b12 mapped via AOSP Generic.kl (key 304..316), where left=Button A, bottom=Button B,
+  // right=Button C, top=Button X, L1=Button Y, R1=Button Z, L2=Button L1, R2=Button R1,
+  // Minus=Button L2, Plus=Button R2, L3=Select, R3=Start, Home=Mode.
+  return (lower.contains("afterglow") || lower.contains("performance designed products")) &&
+         dev->FindInput("Button C") != nullptr && dev->FindInput("Button Z") != nullptr;
+}
+
 static void AutoAssignControllersOnBoot()
 {
   const auto pads = ciface::Android::GetPreferredAutoPadGamepads();
@@ -634,16 +648,30 @@ static void AutoAssignControllersOnBoot()
 
         auto* pad = static_cast<GCPad*>(Pad::GetConfig()->GetController(i));
         pad->SetDefaultDevice(info.qualifier);
+        const bool afterglow_kl = IsAfterglowSwitchGeneric(info.name, dev.get());
 
-        // Face buttons: Xbox layout (A bottom, B right, X left, Y top)
+        // Face buttons: Xbox layout (A bottom, B right, X left, Y top) for external controllers;
+        // RP5 in Retro mode naturally sends Nintendo letters as Button A/B/X/Y.
         if (auto* buttons = pad->GetGroup(PadGroup::Buttons))
         {
-          buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button A"}));
-          buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button B"}));
-          buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button X"}));
-          buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button Y"}));
-          buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Button R1", "Button L1"}));
-          buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Start", "Select"}));
+          if (afterglow_kl)
+          {
+            buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button B"}));   // bottom
+            buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button C"}));   // right
+            buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button A"}));   // left
+            buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button X"}));   // top
+            buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Button Z"}));   // R1
+            buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Button R2"}));  // Plus
+          }
+          else
+          {
+            buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button A"}));
+            buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button B"}));
+            buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button X"}));
+            buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button Y"}));
+            buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Button R1", "Button L1"}));
+            buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Start", "Select"}));
+          }
         }
 
         // Main Stick (Left analog)
@@ -676,25 +704,35 @@ static void AutoAssignControllersOnBoot()
                                             AutoAxis(AMOTION_EVENT_AXIS_RX, false)}));
         }
 
-        // Triggers (supports analog LTRIGGER/RTRIGGER/BRAKE/GAS AND digital Switch L2/R2)
+        // Triggers (supports analog LTRIGGER/RTRIGGER/BRAKE/GAS, digital L2/R2, and Afterglow Generic.kl)
         if (auto* triggers = pad->GetGroup(PadGroup::Triggers))
         {
-          triggers->SetControlExpression(
-              0, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
-                                          AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
-                                          "Button L2"}));
-          triggers->SetControlExpression(
-              1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RTRIGGER, false),
-                                          AutoAxis(AMOTION_EVENT_AXIS_GAS, false),
-                                          "Button R2"}));
-          triggers->SetControlExpression(
-              2, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
+          if (afterglow_kl)
+          {
+            triggers->SetControlExpression(0, PickFirstInput(dev.get(), {"Button L1"}));  // L2
+            triggers->SetControlExpression(1, PickFirstInput(dev.get(), {"Button R1"}));  // R2
+            triggers->SetControlExpression(2, PickFirstInput(dev.get(), {"Button L1"}));  // L2 analog
+            triggers->SetControlExpression(3, PickFirstInput(dev.get(), {"Button R1"}));  // R2 analog
+          }
+          else
+          {
+            triggers->SetControlExpression(
+                0, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
                                             AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
                                             "Button L2"}));
-          triggers->SetControlExpression(
-              3, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RTRIGGER, false),
+            triggers->SetControlExpression(
+                1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RTRIGGER, false),
                                             AutoAxis(AMOTION_EVENT_AXIS_GAS, false),
                                             "Button R2"}));
+            triggers->SetControlExpression(
+                2, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
+                                              AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
+                                              "Button L2"}));
+            triggers->SetControlExpression(
+                3, PickFirstInput(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_RTRIGGER, false),
+                                              AutoAxis(AMOTION_EVENT_AXIS_GAS, false),
+                                              "Button R2"}));
+          }
         }
 
         // D-Pad (supports both HAT axes and digital DPAD keys)
@@ -747,16 +785,30 @@ static void AutoAssignControllersOnBoot()
 
         auto* wiimote = Wiimote::GetConfig()->GetController(i);
         wiimote->SetDefaultDevice(info.qualifier);
+        const bool afterglow_kl = IsAfterglowSwitchGeneric(info.name, dev.get());
 
         if (auto* buttons = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Buttons))
         {
-          buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button A"}));
-          buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button B"}));
-          buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button X"}));
-          buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button Y"}));
-          buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Select", "Button L1"}));
-          buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Start"}));
-          buttons->SetControlExpression(6, PickFirstInput(dev.get(), {"Mode", "Button R3"}));
+          if (afterglow_kl)
+          {
+            buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button B"}));   // A bottom
+            buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button C"}));   // B right
+            buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button A"}));   // 1 left
+            buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button X"}));   // 2 top
+            buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Button L2"}));  // Minus
+            buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Button R2"}));  // Plus
+            buttons->SetControlExpression(6, PickFirstInput(dev.get(), {"Mode"}));       // Home
+          }
+          else
+          {
+            buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button A"}));
+            buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button B"}));
+            buttons->SetControlExpression(2, PickFirstInput(dev.get(), {"Button X"}));
+            buttons->SetControlExpression(3, PickFirstInput(dev.get(), {"Button Y"}));
+            buttons->SetControlExpression(4, PickFirstInput(dev.get(), {"Select", "Button L1"}));
+            buttons->SetControlExpression(5, PickFirstInput(dev.get(), {"Start"}));
+            buttons->SetControlExpression(6, PickFirstInput(dev.get(), {"Mode", "Button R3"}));
+          }
         }
 
         if (auto* dpad = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::DPad))
@@ -789,7 +841,9 @@ static void AutoAssignControllersOnBoot()
 
         if (auto* shake = Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Shake))
         {
-          const std::string btn = PickFirstInput(dev.get(), {"Button R1", "Button R3"});
+          const std::string btn = afterglow_kl
+                                      ? PickFirstInput(dev.get(), {"Button Z", "Start"})
+                                      : PickFirstInput(dev.get(), {"Button R1", "Button R3"});
           shake->SetControlExpression(0, btn);
           shake->SetControlExpression(1, btn);
           shake->SetControlExpression(2, btn);
@@ -809,11 +863,19 @@ static void AutoAssignControllersOnBoot()
 
         if (auto* n_buttons = Wiimote::GetNunchukGroup(i, WiimoteEmu::NunchukGroup::Buttons))
         {
-          n_buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button L1"}));
-          n_buttons->SetControlExpression(
-              1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
-                                          AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
-                                          "Button L2"}));
+          if (afterglow_kl)
+          {
+            n_buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button Y"}));   // L1
+            n_buttons->SetControlExpression(1, PickFirstInput(dev.get(), {"Button L1"}));  // L2
+          }
+          else
+          {
+            n_buttons->SetControlExpression(0, PickFirstInput(dev.get(), {"Button L1"}));
+            n_buttons->SetControlExpression(
+                1, PickOrInputs(dev.get(), {AutoAxis(AMOTION_EVENT_AXIS_LTRIGGER, false),
+                                            AutoAxis(AMOTION_EVENT_AXIS_BRAKE, false),
+                                            "Button L2"}));
+          }
         }
 
         if (auto* n_stick = Wiimote::GetNunchukGroup(i, WiimoteEmu::NunchukGroup::Stick))
@@ -830,7 +892,9 @@ static void AutoAssignControllersOnBoot()
 
         if (auto* n_shake = Wiimote::GetNunchukGroup(i, WiimoteEmu::NunchukGroup::Shake))
         {
-          const std::string btn = PickFirstInput(dev.get(), {"Button L3", "Button L1"});
+          const std::string btn = afterglow_kl
+                                      ? PickFirstInput(dev.get(), {"Select", "Button Y"})
+                                      : PickFirstInput(dev.get(), {"Button L3", "Button L1"});
           n_shake->SetControlExpression(0, btn);
           n_shake->SetControlExpression(1, btn);
           n_shake->SetControlExpression(2, btn);

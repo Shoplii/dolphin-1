@@ -137,6 +137,11 @@ bool IsLikelyBuiltInName(const std::string& lower_name)
 
 bool IsExternalInputDevice(JNIEnv* env, jobject input_device, const std::string& lower_name)
 {
+  // Built-in handheld pads like "Retroid Pocket Controller" often report isExternal() == true
+  // because they attach over an internal USB/uinput bridge, so always check built-in names first.
+  if (IsLikelyBuiltInName(lower_name))
+    return false;
+
   if (s_input_device_is_external != nullptr)
   {
     const jboolean ext = env->CallBooleanMethod(input_device, s_input_device_is_external);
@@ -149,7 +154,7 @@ bool IsExternalInputDevice(JNIEnv* env, jobject input_device, const std::string&
       return ext == JNI_TRUE;
     }
   }
-  return !IsLikelyBuiltInName(lower_name);
+  return true;
 }
 
 bool HasAnalogStickAxes(JNIEnv* env, jobject input_device)
